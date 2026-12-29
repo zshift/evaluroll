@@ -343,15 +343,40 @@ impl Eval for Factor {
 
 // region: DiceRoll
 
+/// The condition for rolling another die after a roll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Explode {
+    Maximum,
+    Equal(u32),
+    AtLeast(u32),
+    AtMost(u32),
+}
+
+impl Explode {
+    fn matches(self, result: u32, sides: u32) -> bool {
+        match self {
+            Self::Maximum => result == sides,
+            Self::Equal(n) => result == n,
+            Self::AtLeast(n) => result >= n,
+            Self::AtMost(n) => result <= n,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DiceRoll {
     pub count: Option<Box<RollExpr>>,
     pub sides: Box<RollExpr>,
+    /// Each matching roll adds a separate die before keep/drop is applied.
+    pub explode: Option<Explode>,
     pub keep: Option<KeepDice>,
     pub drop: Option<DropDice>,
 }
 
 impl DiceRoll {
+    // Bound the whole dice pool even if a custom RNG always triggers another roll.
+    const MAX_EXTRA_ROLLS: usize = 100_000;
+
     pub fn new(
         count: Option<RollExpr>,
         sides: RollExpr,
@@ -361,6 +386,7 @@ impl DiceRoll {
         Self {
             count: count.map(Box::new),
             sides: Box::new(sides),
+            explode: None,
             keep,
             drop,
         }
@@ -374,21 +400,37 @@ impl DiceRoll {
         rolls.sort()
     }
 
-    fn total(rolls: &[Roll]) -> i32 {
+    fn total(rolls: &[Roll]) -> Result<i32> {
         rolls
             .iter()
             .filter(|r| r.keep)
-            .map(|r| r.result as i32)
-            .sum()
+            .try_fold(0_i32, |sum, r| sum.checked_add(r.result as i32))
+            .ok_or(Error::InvalidExpression)
     }
 
-    fn roll_dice<R: Rng + ?Sized>(&self, rng: &mut R, count: u32, sides: u32) -> Vec<Roll> {
-        (0..count)
-            .map(move |_| Roll {
-                result: rng.random_range(1..=sides),
-                keep: true,
-            })
-            .collect()
+    fn roll_dice<R: Rng + ?Sized>(&self, rng: &mut R, count: u32, sides: u32) -> Result<Vec<Roll>> {
+        // Reject triggers that match every face, including computed side counts.
+        if self
+            .explode
+            .is_some_and(|e| e.matches(1, sides) && e.matches(sides, sides))
+        {
+            return Err(Error::InvalidExpression);
+        }
+
+        let mut required = count as usize;
+        let limit = required + Self::MAX_EXTRA_ROLLS;
+        let mut rolls = Vec::with_capacity(required);
+        while rolls.len() < required {
+            let result = rng.random_range(1..=sides);
+            rolls.push(Roll { result, keep: true });
+            if self.explode.is_some_and(|e| e.matches(result, sides)) {
+                if required == limit {
+                    return Err(Error::InvalidExpression);
+                }
+                required += 1;
+            }
+        }
+        Ok(rolls)
     }
 }
 
@@ -412,7 +454,7 @@ impl Eval for DiceRoll {
             .check_greater_than(1)
             .map_err(|_| Error::InvalidSides)?;
 
-        let mut rolls = self.roll_dice(rng, count_roll.total as u32, sides_roll.total as u32);
+        let mut rolls = self.roll_dice(rng, count_roll.total as u32, sides_roll.total as u32)?;
 
         let keep_rolls = if let Some(keep) = &self.keep {
             let sort = match keep {
@@ -466,7 +508,7 @@ impl Eval for DiceRoll {
             Vec::new()
         };
 
-        let total = Self::total(&rolls);
+        let total = Self::total(&rolls)?;
 
         Ok(Output {
             rolls: [

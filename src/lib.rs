@@ -1,7 +1,7 @@
 //! Evaluroll is a dice roll evaluator for tabletop games.
 //! It supports dice notation and basic arithmetic,
 //! as specified in the [roll20 spec](https://wiki.roll20.net/Dice_Reference#Roll20_Dice_Specification).
-//! It also supports keeping and dropping dice, as well as parenthesized expressions.
+//! It also supports exploding, keeping and dropping dice, as well as parenthesized expressions.
 //!
 //! It also supports parsing into an AST, which can be used to evaluate the expression multiple times.
 //!
@@ -123,6 +123,22 @@ pub trait Eval {
 /// # }
 /// ```
 ///
+/// **Exploding dice**
+///
+/// A `!` adds another roll whenever a die shows its maximum. Each additional
+/// roll can also explode and counts separately for keep and drop. Use `!3`
+/// or `!=3` for equality, `!>4` for 4 or higher, and `!<2` for 2 or lower.
+/// A trigger that matches every face or more than 100,000 extra rolls in a
+/// single dice pool returns [`Error::InvalidExpression`].
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let output = evaluroll::eval(&mut rand::rng(), "d6!")?;
+/// assert!(output.rolls.last().unwrap().result < 6);
+/// # Ok(())
+/// # }
+/// ```
+///
 /// **Keep highest**
 /// ```
 /// use rand::rngs::SmallRng;
@@ -160,7 +176,8 @@ peg::parser! {
     ///
     /// <Factor>         ::= <Integer> | <DiceRoll> | <NestedExpr>
     ///
-    /// <DiceRoll>       ::= <RollExpression>? "d" <RollExpression> <Keep>? <Drop>?
+    /// <DiceRoll>       ::= <RollExpression>? "d" <RollExpression> <Explode>? <Keep>? <Drop>?
+    /// <Explode>        ::= "!" (("=" | ">" | "<")? <Number>)?
     /// <RollExpression> ::= <Number> | <NestedExpr>
     ///
     /// <NestedExpr>     ::= "(" <_> <Expression> <_> ")"
@@ -218,7 +235,9 @@ peg::parser! {
 
         // <Number> ::= <Digit> <Number>?
         // <Digit> ::= "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
-        rule number() -> u32 = n:$(['0'..='9']+) { n.parse::<u32>().unwrap().trace() }
+        rule number() -> u32 = n:$(['0'..='9']+) {?
+            n.parse::<u32>().map(Traceable::trace).map_err(|_| "a 32-bit unsigned integer")
+        }
 
         // <NestedExpr> ::= "(" <_> <Expression> <_> ")"
         rule nested_expression() -> Expression = "(" _ e:expression() _ ")" { e.trace() }
@@ -226,12 +245,20 @@ peg::parser! {
         /// Rolls the dice :D
         ///
         /// ```bnf
-        /// <DiceRoll> ::= <RollExpression>? "d" <RollExpression> <Keep>? <Drop>?
+        /// <DiceRoll> ::= <RollExpression>? "d" <RollExpression> <Explode>? <Keep>? <Drop>?
         /// ```
         rule dice_roll() -> DiceRoll
-            = count:roll_expression()? "d" sides:roll_expression() keep:keep()? drop:drop()? {
-                DiceRoll::new(count, sides, keep, drop).trace()
+            = count:roll_expression()? "d" sides:roll_expression() explode:explode()? keep:keep()? drop:drop()? {
+                let mut roll = DiceRoll::new(count, sides, keep, drop);
+                roll.explode = explode;
+                roll.trace()
             }
+
+        rule explode() -> Explode
+            = "!>" n:number() { Explode::AtLeast(n) }
+            / "!<" n:number() { Explode::AtMost(n) }
+            / "!" "="? n:number() { Explode::Equal(n) }
+            / "!" { Explode::Maximum }
 
         // <RollExpression> ::= <Number> | "(" <_> <Expression> <_> ")"
         rule roll_expression() -> RollExpr
@@ -244,14 +271,14 @@ peg::parser! {
         // <Keep> ::= <KeepHigh> | <KeepLow>
         rule keep() -> KeepDice
             = "kl" e:roll_expression() { KeepDice::Low(Box::new(e)).trace() }
-            / ("k" / "kh") e:roll_expression() { KeepDice::High(Box::new(e)).trace() }
+            / ("kh" / "k") e:roll_expression() { KeepDice::High(Box::new(e)).trace() }
 
         // <DropLow> ::= ("d" | "dl") <RollExpression>
         // <DropHigh> ::= "dh" <RollExpression>
         // <Drop> ::= <DropHigh> | <DropLow>
         rule drop() -> DropDice
             = "dh" e:roll_expression() { DropDice::High(Box::new(e)).trace() }
-            / ("d" / "dl") e:roll_expression() { DropDice::Low(Box::new(e)).trace() }
+            / ("dl" / "d") e:roll_expression() { DropDice::Low(Box::new(e)).trace() }
 
         // <AddOp> ::= "+" | "-"
         rule add_op() -> AddOp
@@ -316,10 +343,89 @@ mod tests {
     use crate::{ast::*, parser, Eval};
 
     use once_cell::sync::Lazy;
+    use rand::SeedableRng;
     use rand_hc::Hc128Rng;
     use rayon::prelude::*;
 
     static RNG: Lazy<Hc128Rng> = Lazy::new(rand::make_rng);
+
+    #[test]
+    fn exploding_dice_chain_and_resume_the_original_roll() -> Result<()> {
+        // This seed rolls 6, 6, 2, 3 on a d6. The last roll is the second die.
+        let mut rng = Hc128Rng::seed_from_u64(48);
+        let output = super::eval(&mut rng, "2d(3 + 3)! + 1")?;
+        assert_eq!(output.total, 18);
+        assert_eq!(
+            output.rolls,
+            [6, 6, 2, 3].map(|result| Roll { result, keep: true })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exploding_dice_compare_points() -> Result<()> {
+        for (expr, seed, expected) in [
+            ("d6!", 0, vec![5]),
+            ("d6!3", 3, vec![3, 1]),
+            ("d6!=3", 3, vec![3, 1]),
+            ("d6!>4", 0, vec![5, 3]),
+            ("d6!>4", 2, vec![4, 1]),
+            ("d6!<2", 23, vec![1, 2, 3]),
+        ] {
+            let mut rng = Hc128Rng::seed_from_u64(seed);
+            let output = super::eval(&mut rng, expr)?;
+            let results: Vec<_> = output.rolls.iter().map(|r| r.result).collect();
+            assert_eq!(results, expected, "{expr}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exploding_dice_apply_keep_and_drop_after_explosions() -> Result<()> {
+        for (expr, kept, total) in [
+            ("2d6!kh2", [true, true, false, false], 12),
+            ("2d6!dl1", [true, true, false, true], 15),
+        ] {
+            let mut rng = Hc128Rng::seed_from_u64(48);
+            let output = super::eval(&mut rng, expr)?;
+            assert_eq!(output.total, total);
+            assert_eq!(
+                output.rolls.iter().map(|r| r.keep).collect::<Vec<_>>(),
+                kept
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exploding_dice_check_the_kept_total_for_overflow() -> Result<()> {
+        // The first two rolls both exceed half of i32::MAX.
+        let mut rng = Hc128Rng::seed_from_u64(48);
+        assert!(matches!(
+            super::eval(&mut rng, "d1500000000!>1000000000"),
+            Err(super::Error::InvalidExpression)
+        ));
+
+        let mut rng = Hc128Rng::seed_from_u64(48);
+        let output = super::eval(&mut rng, "d1500000000!>1000000000k1")?;
+        assert_eq!(output.rolls.len(), 3);
+        assert_eq!(output.total, output.rolls[1].result as i32);
+        Ok(())
+    }
+
+    #[test]
+    fn exploding_dice_reject_unconditional_and_malformed_triggers() {
+        let mut rng = Hc128Rng::seed_from_u64(0);
+        for expr in ["d6!>1", "d(2 + 4)!<6"] {
+            assert!(matches!(
+                super::eval(&mut rng, expr),
+                Err(super::Error::InvalidExpression)
+            ));
+        }
+        for expr in ["d6!>", "d6!<", "d6!=", "d6!!", "d6!4294967296"] {
+            assert!(super::parse(expr).is_err(), "{expr}");
+        }
+    }
 
     #[test]
     fn roll_cmp() {
